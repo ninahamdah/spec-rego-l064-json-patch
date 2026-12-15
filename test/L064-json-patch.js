@@ -56,8 +56,10 @@ test('sets: a member is its own path', () => {
   assert.deepEqual(patch('{"foo": {"a", "b"}, "bar": {"c", "d"}}',
     '[{"op": "move", "from": "foo/a", "path": "bar/a"}]'), { bar: ['a', 'c', 'd'], foo: ['b'] });
   assert.deepEqual(patch('{[1]}', '[{"op": "add", "path": [[1], 1], "value": 2}]'), [[1, 2]]);
-  assert.deepEqual(patch('{"foo": {"a", "b"}}', '[{"op": "replace", "path": "foo/b", "value": "x"}]'),
-    { foo: ['a', 'x'] });
+  // Replace is delete then insert in OPA, so a set member replaced by a different value fails the insert.
+  assert.equal(patch('{"foo": {"a", "b"}}', '[{"op": "replace", "path": "foo/b", "value": "x"}]'), undefined);
+  assert.deepEqual(patch('{"foo": {"a", "b"}}', '[{"op": "replace", "path": "foo/b", "value": "b"}]'),
+    { foo: ['a', 'b'] });
   assert.deepEqual(patch('{1, 2}', '[{"op": "add", "path": [3], "value": 3}]'), [1, 2, 3]);
 });
 
@@ -95,12 +97,62 @@ test('operand and patch shape errors, strict', () => {
   assert.deepEqual(strictError('x := json.patch({}, input)', { input: '"nope"' }),
     ['eval_type_error', 'json.patch: operand 2 must be array but got string']);
   assert.deepEqual(strictError('x := json.patch({}, [input])', { input: '"nope"' }),
-    ['eval_type_error', 'json.patch: operand 2 must be array of objects but got array containing string']);
+    ['eval_builtin_error',
+      'json.patch: must be an array of JSON-Patch objects, but at least one element is not an object']);
   assert.deepEqual(strictError('x := json.pointer_escape(input)', { input: '1' }),
     ['eval_type_error', 'json.pointer_escape: operand 1 must be string but got number']);
-  const [code, message] = strictError('x := json.patch({"a": 1}, [{"op": "remove", "path": "/b"}])');
-  assert.equal(code, 'eval_builtin_error');
-  assert.ok(message.startsWith('json.patch: remove operation does not apply'));
+  // OPA v1.23.0's own words and check order (applyPatches + edittree), strict.
+  const strictCases = [
+    ['x := json.patch({"a": 1}, [{"op": "remove", "path": "/b"}])',
+      'json.patch: cannot delete child key "b" that does not exist'],
+    ['x := json.patch({"a": 1}, [{"value": 1}])',
+      "json.patch: missing required attribute 'path'"],
+    ['x := json.patch({"a": 1}, [{"path": "/a"}])',
+      "json.patch: missing required attribute 'op'"],
+    ['x := json.patch({"a": 1}, [{"op": "spam", "path": "/a"}])',
+      "json.patch: unrecognized op: 'spam'"],
+    ['x := json.patch({"a": 1}, [{"op": "add", "path": "/b"}])',
+      "json.patch: missing required attribute 'value'"],
+    ['x := json.patch({"a": 1}, [{"op": "move", "path": "/b"}])',
+      "json.patch: missing required attribute 'from'"],
+    ['x := json.patch({"a": 1}, [{"op": "add", "path": "/x/y", "value": 1}])',
+      'json.patch: path "x" does not exist in object term {"a": 1}'],
+    ['x := json.patch({"a", "b"}, [{"op": "remove", "path": "/c"}])',
+      'json.patch: cannot delete child key "c" that does not exist'],
+    ['x := json.patch({"a", "b"}, [{"op": "test", "path": "/c", "value": "c"}])',
+      'json.patch: path ["c"] does not exist in set term {"a", "b"}'],
+    ['x := json.patch([1, 2], [{"op": "remove", "path": "/5"}])',
+      'json.patch: index for array delete out of bounds'],
+    ['x := json.patch([1, 2], [{"op": "add", "path": "/5", "value": 3}])',
+      'json.patch: index for array insertion out of bounds'],
+    ['x := json.patch([1, 2], [{"op": "test", "path": "/01", "value": 2}])',
+      'json.patch: leading zeros are not allowed in JSON paths'],
+    ['x := json.patch([1, 2], [{"op": "test", "path": "/x", "value": 2}])',
+      'json.patch: invalid string for indexing'],
+    ['x := json.patch({"a": 1}, [{"op": "test", "path": "/a", "value": 2}])',
+      'json.patch: value from EditTree != patch value.\n\nExpected: 2\n\nFound: 1'],
+    ['x := json.patch(5, [{"op": "add", "path": "/a", "value": 1}])',
+      'json.patch: expected composite type, found value: 5 (type: ast.Number)'],
+    ['x := json.patch({"a": 5}, [{"op": "add", "path": "/a/b", "value": 1}])',
+      'json.patch: expected composite type, found value: 5 (type: ast.Number)'],
+    ['x := json.patch({"a": 5}, [{"op": "add", "path": "/a/b/c", "value": 1}])',
+      'json.patch: expected composite type for path "b", found value: 5 (type: ast.Number)'],
+    ['x := json.patch({"a"}, [{"op": "add", "path": "/b", "value": "c"}])',
+      'json.patch: set key "b" does not equal value to be inserted "c"'],
+  ];
+  for (const [query, message] of strictCases) {
+    assert.deepEqual(strictError(query), ['eval_builtin_error', message], query);
+  }
+  assert.deepEqual(strictError('x := json.patch({"a": 1}, [{"op": "add", "path": {"a"}, "value": 1}])'),
+    ['eval_type_error',
+      'json.patch: operand 2 must be one of {set, array} containing string paths or array of path segments but got set']);
+  // A non-string op is refused by the type checker in a literal; through input it reaches the builtin.
+  assert.deepEqual(
+    strictError('x := json.patch({"a": 1}, input)', { input: '[{"op": 1, "path": "/a"}]' }),
+    ['eval_builtin_error', "json.patch: attribute 'op' must be a string but found: number"]);
+  // Leading slashes are all dropped (TrimLeft): "//a" names "a", "/" alone names the empty key.
+  assert.deepEqual(patch('{"a": 1}', '[{"op": "test", "path": "//a", "value": 1}]'), { a: 1 });
+  assert.deepEqual(patch('{}', '[{"op": "add", "path": "///", "value": 1}]'), { '': 1 });
   assert.equal(viaInput({ a: 1 }, [{ op: 'add', path: '/b', value: 2 }]).b, 2);
 });
 
